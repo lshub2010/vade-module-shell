@@ -7,7 +7,7 @@ name = "shell-module"
 version = "1.0.0"
 description = "Vade module: one subprocess per call, confined cwd, no shell, bounded output"
 requires-python = ">=3.10"
-dependencies = ["vade-sdk==0.1.*"]
+dependencies = ["vade-sdk==0.2.*"]
 
 [project.optional-dependencies]
 core = ["vade-sdk[core]==0.1.*"]
