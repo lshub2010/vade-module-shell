@@ -195,10 +195,12 @@ modules/shell/
 ## 运行
 
 ```bash
-pip install -e sdk/python          # 或 pip install "vade-sdk==0.1.*"
-pip install -e modules/shell
+# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
+# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
+# Python 绑定和本机原生库；只用独立模式可省略 [core]。
+python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
 
-pytest modules/shell/tests -q      # 80 passed（无 core；无 SDK 时 server 测试 skip）
+pytest tests -q      # 80 passed（无 core；无 SDK 时 server 测试 skip）
 python -m shell_module --check     # exit 0，并把 manifest 打到 stdout
 
 SHELL_ROOTS=/data/workspace \
