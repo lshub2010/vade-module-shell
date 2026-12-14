@@ -5,6 +5,9 @@
 **时间**（超时杀整个进程组并返回 `timed_out`）、**大小**（stdout+stderr 合计 48 KiB，
 含 JSON 信封；超出部分边读边丢，绝不因写满管道而卡死）。
 
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
+
 ## 工具
 
 | 工具 | 签名 | 结果 | risk | idempotent |
@@ -45,13 +48,13 @@ SHELL_DATA_DIR=/data/workspace             # 未设置 SHELL_ROOTS 时的默认�
   而不是 `NOT_FOUND`——错误信息不能变成"根外什么存在"的探针。
 
 > **cwd 是起点，不是牢笼。** 命令自己仍可 `cd ..`、仍可读它 uid 能读的任何文件。
-> 真正的隔离来自容器：uid 10001、`/data` 之外没有可写层、必要时 `--network=none`。
+> 容器只是隔离的一部分：使用低权限 uid 10001、只读根文件系统，离线运行时可加 `--network=none`。
 > 本模块不会假装自己比这更强。
 
 ### 2. 不经过 shell
 
 命令字符串用 `shlex.split`（POSIX 规则）拆成 argv，再 `Popen(argv)`——
-**永远不是** `shell=True`，因此不存在注入面。但仍然**拒绝** shell 语法，而不是
+不用 `shell=True`，但被调用的程序仍可能解释参数或读写文件。这里**拒绝** shell 语法，而不是
 把 `|` 当成普通参数传下去：
 
 | 写法 | 结果 |
@@ -86,7 +89,7 @@ PATH 里永远没有空串 / `.`，否则沙箱内一个同名文件就能顶替
 `timeout_s` 必须是整数，范围 `[1, 120]`（`true`、`"5"`、`1.5` 都拒绝）。
 
 子进程用 `start_new_session=True` 启动，因此自己是一个进程组组长。超时后
-`os.killpg(pid, SIGKILL)`——**孙进程一起死**，不会留下后台孤儿继续跑。
+`os.killpg(pid, SIGKILL)`——终止仍在该组中的后代；不保证清理自行离组的进程。
 `test_timeout_also_reaps_a_grandchild` 覆盖这条。
 
 杀完最多等 5 秒；然后对两个读线程做**有界 join**（5 秒）。如果某个逃出进程组的
@@ -120,23 +123,18 @@ PATH 里永远没有空串 / `.`，否则沙箱内一个同名文件就能顶替
 会写满管道后永久阻塞，`wait()` 就再也不会返回。`test_a_flooding_command_still_finishes`
 用 4 MB 输出钉住这条（并且断言耗时正常，不是"刚好没超时"）。
 
-### 6. 可选命令白名单
+### 6. 命令白名单（默认拒绝）
 
 ```bash
-SHELL_ALLOWLIST=python3:pytest:git    # ':' 分隔；空/未设置 = 不限制
+SHELL_ALLOWLIST=echo       # 只允许一个经审核的程序名
+# 多项用逗号分隔，仍兼容系统路径分隔符（POSIX 上为冒号）。
 ```
 
-- 取 `shlex.split` 后的 `argv[0]` 的 **basename** 比对：`/usr/local/bin/python3`
-  按 `python3` 判定，绝对路径不能绕过白名单。
-- 白名单条目自身也归一化成 basename：写 `/usr/bin/curl` 等于写 `curl`（否则它永远
-  匹配不上，静默拒绝一个本来想放行的命令）。
-- 空列表 = 不限制，**由 core 审批把关**。这一栏是运维的收口，不是本模块的审批层。
-- `shell_which` 同样受白名单约束，否则它会变成"白名单外有哪些命令"的探测面。
-
-> **白名单不是沙箱。** 放行 `python3` 等于放行任意代码（`python3 -c ...` 就是完整
-> 逃逸）；根目录里放一个同名可执行文件也能被 `./python3` 调用，因为比对的是
-> basename。这个开关只回答"这台机器上允许出现哪些命令名"，不回答"命令能做什么"。
-> 后一个问题由容器与 core 审批回答。
+- `SHELL_ALLOWLIST` 为空、仅有空白/分隔符或未设置时，`shell_exec` 和 `shell_which`
+  均返回 `PERMISSION_DENIED`。Core 审批不能替代本地白名单。老版本从空配置升级时须先核对实际所需命令。
+- 命令与条目都按 **basename** 精确比对；不支持通配符，也不能把写入完整路径当作固定某个二进制的保证。
+- **白名单不是沙箱**。它不限制参数、程序内部行为或操作系统权限。只开放必要的、可信的程序名；
+  不要用通用解释器替代逐项授权。用低权限账户、隔离的运行环境和 Core 审批约束真实操作。
 
 ### 7. 错误码与信息
 
@@ -162,9 +160,8 @@ v1 传输**没有分片**，一帧明文上限 65519 字节（`FRAME_PLAINTEXT_B
 
 所以在 core 后面部署**不需要另外调小输出**：`shell_exec` 的结果一定能装进一帧，
 装不下的部分在模块里就被截断并标 `truncated=true`，而不是让 transport 在
-`payload > 65519` 时 fatal 断链。这条是正确性，不是优化——一次合法的工具调用
-不该因为"命令话多"而杀死连接。需要更多输出时，让命令把结果写进根目录里的文件，
-再用 `fs_read` 分块读回来：shell 只负责跑，不负责搬运大块数据。
+`payload > 65519` 时 fatal 断链。需要更多输出时，由操作者安排独立、获准的文件读取流程。
+模块不直接调用其他模块。
 
 `--standalone` 不经过 transport，但预算不变——阈值不随部署方式变化，`truncated`
 的语义在哪里都一致。
@@ -172,7 +169,7 @@ v1 传输**没有分片**，一帧明文上限 65519 字节（`FRAME_PLAINTEXT_B
 ## 布局
 
 ```
-modules/shell/
+vade-module-shell/
 ├── manifest.json            generated — never hand-edited
 ├── pyproject.toml
 ├── src/shell_module/
@@ -180,7 +177,7 @@ modules/shell/
 │   └── server.py            ModuleApp + ToolSpec, only forwards
 ├── tests/test_tools.py      runs without vade-sdk installed
 ├── tests/test_server.py     skipped when vade-sdk is missing
-├── Dockerfile               build from the REPO ROOT (needs sdk/python)
+├── Dockerfile               build from this module repository
 └── data/                    module key lives here (gitignored, volume it)
 ```
 
@@ -195,25 +192,25 @@ modules/shell/
 ## 运行
 
 ```bash
-# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
-# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
-# Python 绑定和本机原生库；只用独立模式可省略 [core]。
-python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
 
-pytest tests -q      # 80 passed（无 core；无 SDK 时 server 测试 skip）
+python -m pytest tests -q -rs
 python -m shell_module --check     # exit 0，并把 manifest 打到 stdout
 
-SHELL_ROOTS=/data/workspace \
-  python -m shell_module --standalone shell_exec --args '{"command":"python3 -c \"print(1)\""}'
-# {"ok": true, "result": {"exit_code": 0, "stdout": "1\n", ...}}
+# 仅本机受信输入，使用独立的空工作目录；不经过 Core。
+workdir="$(mktemp -d)"
+SHELL_ROOTS="$workdir" SHELL_ALLOWLIST=echo \
+  python -m shell_module --standalone shell_exec --args '{"command":"echo hello"}'
+# exit 0，stdout 为 "hello\n"
 
-SHELL_ROOTS=/data/workspace \
-  python -m shell_module --standalone shell_exec --args '{"command":"ls | wc -l"}'
-# {"ok": false, "error": {"code": "INVALID_ARGUMENT", ...}}   exit 1  —— 不支持管道
-
-SHELL_ROOTS=/data/workspace \
-  python -m shell_module --standalone shell_exec --args '{"command":"true","cwd":"../../etc"}'
-# {"ok": false, "error": {"code": "PERMISSION_DENIED", ...}}   exit 1
+SHELL_ROOTS="$workdir" SHELL_ALLOWLIST= \
+  python -m shell_module --standalone shell_which --args '{"name":"echo"}'
+# 预期失败：PERMISSION_DENIED，空白名单不放行查询。
+rmdir "$workdir"
 ```
 
 `manifest.json` 由同一条生成路径产出（`--print-manifest` / `--check` /
@@ -224,26 +221,56 @@ PYTHONPATH=src python -m shell_module --print-manifest > manifest.json
 PYTHONPATH=src python -m shell_module --print-manifest | diff - manifest.json   # 空
 ```
 
-连 core（需要 core 白名单里有这个模块的 key，且 core 的 Noise 公钥已知）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
 
 ```bash
-CORE_PUBLIC_KEY=<64 hex> MODULE_KEY_PATH=data/module.key \
-  SHELL_ROOTS=/data/workspace SHELL_ALLOWLIST=python3:git:pytest \
-  python -m shell_module --core wss://127.0.0.1:8443
+CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?}" MODULE_KEY_PATH=data/module.key \
+  SHELL_ROOTS=/data/workspace SHELL_ALLOWLIST=echo \
+  python -m shell_module --core "${VADE_CORE_URL:?}"
 ```
 
 ## 容器
 
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
+
 ```bash
-docker build -f modules/shell/Dockerfile -t vade/shell:dev .
-docker run --rm -v /tmp/agent:/data/workspace --network=none vade/shell:dev \
-  --standalone shell_exec --args '{"command":"python3 --version"}'
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-shell:local .
+docker run --rm --network=none vade-shell:local --check
 ```
 
-镜像里 `SHELL_DATA_DIR=SHELL_ROOTS=/data/workspace`，uid 10001，`/data` 之外没有
-可写层。**跑命令的容器要按"不可信代码"部署**：`--network=none`（命令不需要网络时）、
-`--read-only`、`--pids-limit`、`--memory`，并且 `MODULE_KEY_PATH` 必须挂卷持久化，
-否则指纹变化会被 core 拒绝（AMEND-01）。
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `shell_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-shell:pair .
+docker run --rm --network=none vade-shell:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+`SHELL_DATA_DIR` 和 `SHELL_ROOTS` 默认是 `/data/workspace`。这只限制起始目录，**不是沙箱**。
+镜像默认空白名单；联机也要显式授予最小集合，例如 `-e SHELL_ALLOWLIST=echo`。
+按需配置只读根文件系统、进程数和内存限制；离线测试禁网，接 Core 则严格限制出站。
+不要把宿主机凭据、控制套接字或无关目录挂进容器。
 
 ## 已知限制（有意为之）
 

@@ -185,7 +185,7 @@ def configured_roots() -> tuple[Path, ...]:
 
 
 def configured_allowlist() -> tuple[str, ...]:
-    """`SHELL_ALLOWLIST` as bare command names; empty means "no list".
+    """Bare executable names; unset or blank means deny all (M2/F1).
 
     Entries are reduced to their basename too (`/usr/bin/curl` means `curl`):
     matching happens on `argv[0]`'s basename, so an entry that keeps a directory
@@ -194,7 +194,9 @@ def configured_allowlist() -> tuple[str, ...]:
     """
     raw = os.environ.get("SHELL_ALLOWLIST", "")
     names: list[str] = []
-    for chunk in _split_env_list(raw):
+    # M2 documents commas. Continue accepting the older platform separator
+    # without changing how SHELL_ROOTS (which may contain commas) is parsed.
+    for chunk in _split_env_list(raw.replace(",", os.pathsep)):
         name = os.path.basename(chunk) or chunk
         if name not in names:
             names.append(name)
@@ -205,19 +207,14 @@ def _check_allowed(argv0: str) -> None:
     """Enforce `SHELL_ALLOWLIST` against the basename of `argv[0]`.
 
     Basename, not the literal string: `/usr/local/bin/python3` must be judged as
-    `python3`, otherwise an absolute path would slip past the list. An empty
-    list means "no restriction here" — approval is core's job, this knob is the
-    operator's.
+    `python3`, otherwise an absolute path would slip past the list. Core's
+    approval does not replace an explicit local authorization.
     """
     allowed = configured_allowlist()
     if not allowed:
-        return
-    name = os.path.basename(argv0)
-    if name not in allowed:
-        raise ToolFailure(
-            "PERMISSION_DENIED",
-            f"command {name!r} is not in SHELL_ALLOWLIST (allowed: {', '.join(allowed)})",
-        )
+        raise ToolFailure("PERMISSION_DENIED", "SHELL_ALLOWLIST is empty; commands are disabled")
+    if os.path.basename(argv0) not in allowed:
+        raise ToolFailure("PERMISSION_DENIED", "command is not in SHELL_ALLOWLIST")
 
 
 def resolve_cwd(cwd: Any) -> tuple[Path, Path, str]:

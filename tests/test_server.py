@@ -44,7 +44,8 @@ PY_NAME = os.path.basename(PY)
 
 
 @pytest.fixture()
-def app():
+def app(monkeypatch):
+    monkeypatch.setenv("SHELL_ALLOWLIST", f"{PY_NAME},true")
     return server.build_app()
 
 
@@ -188,7 +189,7 @@ def test_standalone_entrypoint_output(tmp_path):
             json.dumps({"command": f"{PY} -c 'print(\"hi\")'"}),
         ],
         cwd=MODULE_ROOT,
-        env=_cli_env(SHELL_ROOTS=str(tmp_path)),
+        env=_cli_env(SHELL_ROOTS=str(tmp_path), SHELL_ALLOWLIST=PY_NAME),
         capture_output=True,
         text=True,
         timeout=60,
@@ -212,7 +213,7 @@ def test_standalone_denies_an_escape(tmp_path):
             '{"command":"true","cwd":"../../etc"}',
         ],
         cwd=MODULE_ROOT,
-        env=_cli_env(SHELL_ROOTS=str(tmp_path)),
+        env=_cli_env(SHELL_ROOTS=str(tmp_path), SHELL_ALLOWLIST="true"),
         capture_output=True,
         text=True,
         timeout=60,

@@ -50,7 +50,7 @@ def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sandbox:
     outside.mkdir()
     monkeypatch.setenv("SHELL_ROOTS", str(root))
     monkeypatch.delenv("SHELL_DATA_DIR", raising=False)
-    monkeypatch.delenv("SHELL_ALLOWLIST", raising=False)
+    monkeypatch.setenv("SHELL_ALLOWLIST", ",".join((PY_NAME, "true", "definitely-not-a-command-xyz")))
     return Sandbox(root, outside)
 
 
@@ -118,6 +118,7 @@ def test_risk_and_idempotency_are_declared_per_tool():
 
 
 def test_no_roots_means_every_call_is_denied(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SHELL_ALLOWLIST", "true")
     monkeypatch.delenv("SHELL_ROOTS", raising=False)
     monkeypatch.delenv("SHELL_DATA_DIR", raising=False)
     _failure("PERMISSION_DENIED", tools.shell_exec, "true")
@@ -503,9 +504,28 @@ def test_allowlist_matches_the_basename_of_an_absolute_path(box: Sandbox, monkey
     _failure("PERMISSION_DENIED", tools.shell_exec, PY)
 
 
-def test_empty_allowlist_means_no_restriction(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("SHELL_ALLOWLIST", "")
-    assert tools.shell_exec("true")["exit_code"] == 0
+@pytest.mark.parametrize("raw", [None, "", "   ", ", ,", os.pathsep])
+def test_default_deny_precedes_resolution_and_execution(box, monkeypatch, raw):
+    if raw is None:
+        monkeypatch.delenv("SHELL_ALLOWLIST")
+    else:
+        monkeypatch.setenv("SHELL_ALLOWLIST", raw)
+    monkeypatch.setattr(tools, "_spawn", lambda *a: pytest.fail("unexpected execution"))
+    monkeypatch.setattr(tools.shutil, "which", lambda *a, **k: pytest.fail("unexpected lookup"))
+    for method in (tools.shell_which, tools.shell_exec):
+        error = _failure("PERMISSION_DENIED", method, "example")
+        assert "SHELL_ALLOWLIST" in error.message
+
+
+def test_exact_names_accept_comma_and_legacy_separator_without_leaking_policy(monkeypatch):
+    monkeypatch.setenv("SHELL_ALLOWLIST", f"alpha, beta{os.pathsep}gamma,alpha")
+    assert tools.configured_allowlist() == ("alpha", "beta", "gamma")
+    for name in ("alpha", "beta", "gamma"):
+        tools._check_allowed(name)
+    error = _failure("PERMISSION_DENIED", tools._check_allowed, "delta")
+    assert "alpha" not in error.message
+    monkeypatch.setenv("SHELL_ALLOWLIST", "*")
+    _failure("PERMISSION_DENIED", tools._check_allowed, "delta")
 
 
 def test_allowlist_is_not_a_path_list(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
@@ -517,7 +537,7 @@ def test_allowlist_is_not_a_path_list(box: Sandbox, monkeypatch: pytest.MonkeyPa
 # --------------------------------------------------------------------------- which
 
 
-def test_which_resolves_an_executable():
+def test_which_resolves_an_executable(box: Sandbox):
     found = tools.shell_which(PY_NAME)
     assert found["path"] is not None
     assert Path(found["path"]).is_absolute()
