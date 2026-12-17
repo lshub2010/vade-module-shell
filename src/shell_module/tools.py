@@ -37,7 +37,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import threading
@@ -184,37 +183,52 @@ def configured_roots() -> tuple[Path, ...]:
     return tuple(roots)
 
 
+# These are deployment-owned, read-only executable directories, not search
+# paths supplied by a caller, inherited environment or shell workspace.
+_SYSTEM_DIRS = ("/usr/bin", "/bin")
+
+
 def configured_allowlist() -> tuple[str, ...]:
-    """Bare executable names; unset or blank means deny all (M2/F1).
-
-    Entries are reduced to their basename too (`/usr/bin/curl` means `curl`):
-    matching happens on `argv[0]`'s basename, so an entry that keeps a directory
-    would never match and would silently deny a command the operator meant to
-    allow.
-    """
+    """Exact operator entries; never collapse a configured path to its basename."""
     raw = os.environ.get("SHELL_ALLOWLIST", "")
-    names: list[str] = []
-    # M2 documents commas. Continue accepting the older platform separator
-    # without changing how SHELL_ROOTS (which may contain commas) is parsed.
-    for chunk in _split_env_list(raw.replace(",", os.pathsep)):
-        name = os.path.basename(chunk) or chunk
-        if name not in names:
-            names.append(name)
-    return tuple(names)
+    return tuple(dict.fromkeys(_split_env_list(raw.replace(",", os.pathsep))))
 
 
-def _check_allowed(argv0: str) -> None:
-    """Enforce `SHELL_ALLOWLIST` against the basename of `argv[0]`.
-
-    Basename, not the literal string: `/usr/local/bin/python3` must be judged as
-    `python3`, otherwise an absolute path would slip past the list. Core's
-    approval does not replace an explicit local authorization.
-    """
-    allowed = configured_allowlist()
-    if not allowed:
-        raise ToolFailure("PERMISSION_DENIED", "SHELL_ALLOWLIST is empty; commands are disabled")
-    if os.path.basename(argv0) not in allowed:
+def _check_allowed(name: str) -> tuple[str, ...]:
+    """Only a bare identifier can select an operator-approved system program."""
+    if os.name != "posix" or not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ToolFailure("PERMISSION_DENIED", "SHELL_ALLOWLIST requires a bare executable name")
+    candidates = []
+    for item in configured_allowlist():
+        if item == name:
+            candidates.extend(str(Path(d) / name) for d in _SYSTEM_DIRS)
+        elif any(item == str(Path(d) / name) for d in _SYSTEM_DIRS):
+            candidates.append(item)
+    if not candidates:
         raise ToolFailure("PERMISSION_DENIED", "command is not in SHELL_ALLOWLIST")
+    return tuple(dict.fromkeys(candidates))
+
+
+def _resolve_allowed(name: str) -> str | None:
+    candidates = _check_allowed(name)
+    system_dirs = {Path(d).resolve() for d in _SYSTEM_DIRS}
+    found = set()
+    for candidate in candidates:
+        try:
+            f = Path(candidate).resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            raise ToolFailure("PERMISSION_DENIED", "approved executable cannot be resolved") from None
+        if (f.parent not in system_dirs or not f.is_file() or
+                f.stat().st_mode & 0o022 or f.parent.stat().st_mode & 0o022 or
+                os.access(f, os.W_OK) or os.access(f.parent, os.W_OK)):
+            raise ToolFailure("PERMISSION_DENIED", "approved executable is not deployment-protected")
+        if os.access(f, os.X_OK):
+            found.add(f)
+    if len(found) > 1:
+        raise ToolFailure("PERMISSION_DENIED", "ambiguous system executable")
+    return str(found.pop()) if found else None
 
 
 def resolve_cwd(cwd: Any) -> tuple[Path, Path, str]:
@@ -358,8 +372,8 @@ def split_command(command: Any) -> list[str]:
 
 
 def _child_path() -> str:
-    """The PATH the child will search — and the one `shell_which` reports on."""
-    return os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    """Fixed system PATH for the child. Its initial program is already absolute."""
+    return os.pathsep.join(_SYSTEM_DIRS)
 
 
 def _child_env(cwd: Path) -> dict[str, str]:
@@ -509,9 +523,9 @@ def _spawn(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Popen[
     try:
         return subprocess.Popen(argv, **kwargs)  # noqa: S603 - argv, never shell=True
     except FileNotFoundError:
-        raise ToolFailure("NOT_FOUND", f"command not found: {argv[0]}") from None
+        raise ToolFailure("NOT_FOUND", "approved command not found") from None
     except PermissionError:
-        raise ToolFailure("PERMISSION_DENIED", f"command is not executable: {argv[0]}") from None
+        raise ToolFailure("PERMISSION_DENIED", "approved command is not executable") from None
     except OSError as exc:
         # `strerror` only: the cwd may be a host path and must not be echoed.
         raise ToolFailure("INTERNAL", f"cannot start command: {exc.strerror or type(exc).__name__}") from None
@@ -559,7 +573,12 @@ def shell_exec(command: str, timeout_s: int = 30, cwd: str = ".") -> dict[str, A
         )
 
     argv = split_command(command)
-    _check_allowed(argv[0])
+    # Legacy exec callers may supply a pathname as a label. Never stat that
+    # path or pass it to the subprocess; authorise and resolve independently.
+    program = _resolve_allowed(os.path.basename(argv[0]))
+    if program is None:
+        raise ToolFailure("NOT_FOUND", "approved command not found")
+    argv[0] = program
     real, _root, _relative_cwd = resolve_cwd(cwd)
 
     proc = _spawn(argv, real, _child_env(real))
@@ -624,9 +643,7 @@ def shell_which(name: str) -> dict[str, Any]:
         raise ToolFailure(
             "INVALID_ARGUMENT", "name must be a bare command name; path separators are not accepted"
         )
-    _check_allowed(text)
-    found = shutil.which(text, path=_child_path())
-    return {"path": found}
+    return {"path": _resolve_allowed(text)}
 
 
 def all_tools() -> tuple[Callable[..., Any], ...]:

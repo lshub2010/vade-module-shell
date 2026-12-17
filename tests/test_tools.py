@@ -7,8 +7,7 @@ Two things are tested here on purpose and they are not the same thing:
   allowlist. Those are the module's reason to exist, so they are asserted with
   the exact code, not just "raises".
 
-No test needs network. `sys.executable` is the command under test: it is the one
-binary guaranteed to exist in the environment running the suite.
+No test needs network. Command fixtures use the operating system python3.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from shell_module import tools  # noqa: E402
 
-PY = sys.executable
+PY = 'python3'  # command fixture: OS-provided interpreter, not a project path
 PY_NAME = os.path.basename(PY)
 
 
@@ -498,7 +497,7 @@ def test_allowlist_denies_commands_outside_the_list(box: Sandbox, monkeypatch: p
     assert "SHELL_ALLOWLIST" in failure.message
 
 
-def test_allowlist_matches_the_basename_of_an_absolute_path(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
+def test_caller_path_contributes_name_only(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SHELL_ALLOWLIST", "echo")
     assert tools.shell_exec("/bin/echo hi")["stdout"] == "hi\n"
     _failure("PERMISSION_DENIED", tools.shell_exec, PY)
@@ -511,7 +510,7 @@ def test_default_deny_precedes_resolution_and_execution(box, monkeypatch, raw):
     else:
         monkeypatch.setenv("SHELL_ALLOWLIST", raw)
     monkeypatch.setattr(tools, "_spawn", lambda *a: pytest.fail("unexpected execution"))
-    monkeypatch.setattr(tools.shutil, "which", lambda *a, **k: pytest.fail("unexpected lookup"))
+    monkeypatch.setattr(tools.Path, "resolve", lambda *a, **k: pytest.fail("unexpected lookup"))
     for method in (tools.shell_which, tools.shell_exec):
         error = _failure("PERMISSION_DENIED", method, "example")
         assert "SHELL_ALLOWLIST" in error.message
@@ -528,8 +527,8 @@ def test_exact_names_accept_comma_and_legacy_separator_without_leaking_policy(mo
     _failure("PERMISSION_DENIED", tools._check_allowed, "delta")
 
 
-def test_allowlist_is_not_a_path_list(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
-    """`SHELL_ALLOWLIST=/usr/bin/python3` is a name, not a path; basename wins."""
+def test_operator_can_narrow_to_an_exact_system_entry(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
+    """A system pin authorizes that entry only; callers still supply a name."""
     monkeypatch.setenv("SHELL_ALLOWLIST", f"/usr/bin/{PY_NAME}")
     assert tools.shell_exec(f"{PY} -c 'print(2)'")["stdout"] == "2\n"
 

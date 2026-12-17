@@ -39,7 +39,7 @@ pytest.importorskip("vade_sdk", reason="vade-sdk is required for the adapter tes
 
 from shell_module import server, tools  # noqa: E402
 
-PY = sys.executable
+PY = 'python3'  # command fixture: OS-provided interpreter, not a project path
 PY_NAME = os.path.basename(PY)
 
 
