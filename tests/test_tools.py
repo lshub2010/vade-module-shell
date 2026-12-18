@@ -499,8 +499,14 @@ def test_allowlist_denies_commands_outside_the_list(box: Sandbox, monkeypatch: p
 
 def test_caller_path_contributes_name_only(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SHELL_ALLOWLIST", "echo")
-    assert tools.shell_exec("/bin/echo hi")["stdout"] == "hi\n"
+    monkeypatch.setattr(tools, "_spawn", lambda *args: pytest.fail("unexpected process launch"))
     _failure("PERMISSION_DENIED", tools.shell_exec, PY)
+
+    # Record the lookup key and return None (no match), without using host executables.
+    names: list[str] = []
+    monkeypatch.setattr(tools, "_resolve_allowed", names.append)
+    _failure("NOT_FOUND", tools.shell_exec, "/caller-supplied/echo hi")
+    assert names == ["echo"]
 
 
 @pytest.mark.parametrize("raw", [None, "", "   ", ", ,", os.pathsep])
